@@ -91,7 +91,7 @@ codex-rotator refresh limits --all
 codex-rotator refresh limits --alias <alias>
 ```
 
-`list` shows the stored aliases and account metadata. `rotate` activates the healthiest next stored account for the next Codex run, using the persisted rotation policy when configured. `policy show`, `policy set`, and `policy clear` manage that policy. `limits` shows the cached usage snapshot for one or all accounts. `sync` stores the current device auth into the encrypted vault and refreshes that account's limits. `use` writes a stored account back into the live Codex `auth.json` on this device. OAuth add-account remains dashboard/browser-driven.
+`list` shows the stored aliases and account metadata. `rotate` selects the healthiest eligible account under the rotation policy and changes device auth only when a different account is selected. `policy show`, `policy set`, and `policy clear` manage that policy. `limits` shows the cached usage snapshot for one or all accounts. `sync` stores the current device auth into the encrypted vault and refreshes that account's limits. `use` writes a stored account back into the live Codex `auth.json` on this device. OAuth add-account remains dashboard/browser-driven.
 
 Pass `--json` to any CLI command to emit machine-readable JSON on stdout. In JSON mode, refresh progress and errors stay on stderr so stdout remains safe to pipe into `jq`.
 
@@ -111,12 +111,12 @@ Show the current policy:
 codex-rotator policy show
 ```
 
-Configure two preferred business accounts and one reserve pro account:
+Configure a preferred employer Team account and a reserve personal Pro account, replacing `team` and `pro` with your stored aliases:
 
 ```bash
 codex-rotator policy set \
-  --preferred biz1,biz2 \
-  --reserve pro1 \
+  --preferred team \
+  --reserve pro \
   --max-primary-used-percent 60 \
   --max-weekly-used-percent 80
 ```
@@ -124,15 +124,51 @@ codex-rotator policy set \
 With that policy in place, `rotate` behaves like this:
 
 - it only considers preferred aliases first
-- it rotates between preferred aliases when one is heavy-run-safe
+- it selects the eligible account with the lowest weekly usage, then lowest five-hour usage, within the preferred group
+- it keeps the current account when that account ranks best
 - it falls back to reserve aliases only when no preferred alias is safe
 - it leaves device auth unchanged when nothing matches the policy safely
+
+Quota windows are identified by their duration. A weekly-only Pro account is evaluated against the weekly threshold; a Team account with five-hour and weekly windows must meet both thresholds. Accounts with failed refreshes, blocked limits, or unknown window durations are ineligible. The thresholds reserve percentage headroom; they do not predict how many tokens a session can consume.
 
 Reset to the default un-tiered behavior:
 
 ```bash
 codex-rotator policy clear
 ```
+
+### Automatic selection in Pi
+
+The Pi extension uses the same vault and rotation policy. It refreshes quotas when a Codex conversation starts, selects an account, and records that account's alias and identity in the session. Follow-up turns, resumed sessions, and child sessions with account-bound context retain their account. Pi resolves credentials from the vault for each request and refreshes expiring tokens under the shared store lock. Its saved login and Codex's device auth file remain separate from this session selection.
+
+Requires Pi 1.0.2 or later. Register both accounts in Codex Rotator and configure the policy first. From the cloned repository, install the extension into Pi's user directory:
+
+```bash
+mkdir -p "$HOME/.pi/agent/extensions/codex-auth-rotator"
+node --input-type=module -e 'console.log(`export { default } from ${JSON.stringify(process.cwd() + "/extensions/pi/index.ts")};`)' > "$HOME/.pi/agent/extensions/codex-auth-rotator/index.ts"
+printf '{"enabled":true}\n' > "$HOME/.pi/agent/extensions/codex-auth-rotator/config.json"
+```
+
+Run `/reload` in Pi. An existing conversation retains its current account; `/new` starts a conversation selected under the policy. The status shows `Codex account: <alias>`. `/codex-auth-rotate` refreshes quotas and reports the conversation's account. New conversations stop with an error if no account meets the policy.
+
+To switch an existing conversation, wait for its current run to finish and enter `/codex-auth-use <alias>`. The command checks the target account's quota, retains the session ID, transcript, and saved compaction checkpoints, and reloads extensions to clear the previous account's transport state. Other Pi processes keep their accounts. If a provider request fails after switching, `/codex-auth-use <original-alias>` selects the previous account again. Shared remote context stays bound to its owning account.
+
+The configuration contains `enabled`; account aliases and thresholds belong to `codex-rotator policy`. `CODEX_ROTATOR_PI_CONFIG` selects a different extension configuration file.
+
+### Automatic selection for Codex CLI launches
+
+The generic launcher refreshes limits, calls `rotate`, and forwards the original arguments to the real Codex executable. It stops with an error when refresh or selection is unavailable, or no account meets the policy. Partial refresh failures are reported; selection can still use an account whose refresh succeeded.
+
+```bash
+npm link
+mkdir -p "$HOME/bin"
+ln -s "$(command -v codex-rotator-wrap-codex)" "$HOME/bin/codex"
+export PATH="$HOME/bin:$PATH"
+```
+
+Add the PATH line to your shell startup file. Use this launcher for sequential CLI runs, since selection writes the shared Codex device auth file. GUI clients must resolve `codex` to the launcher to use it; Pi's direct model requests use the Pi extension. `CODEX_ROTATOR_BYPASS=1 codex ...` explicitly skips the launch checks.
+
+The Pi SDK is a development dependency for extension type checking and SDK integration tests. The extension uses the provider supplied by the running Pi installation.
 
 ### Useful env overrides
 

@@ -6,6 +6,7 @@ import {
 } from "./accounts.js";
 import { CODEX_AUTH_PATH, STORE_PATH } from "./config.js";
 import type { ExtractedAuth, StoreFile, StoredAccount } from "./types.js";
+import { usageWindows } from "./usage-windows.js";
 
 export type DashboardAccountState = {
   alias: string;
@@ -69,7 +70,14 @@ export function toDashboardState(store: StoreFile, currentAuth: ExtractedAuth | 
       recommended: account.alias === recommended,
       usageCount: account.usageCount,
       requiresReconnect: accountRequiresReconnect(account),
-      usage: account.usage,
+      usage: account.usage && {
+        ...account.usage,
+        rateLimit: account.usage.rateLimit && {
+          ...account.usage.rateLimit,
+          primaryWindow: usageWindows(account.usage.rateLimit).primary,
+          secondaryWindow: usageWindows(account.usage.rateLimit).weekly,
+        },
+      },
     })),
   };
 }

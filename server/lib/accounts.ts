@@ -1,10 +1,10 @@
 import { buildStoredAccount } from "./auth-file.js";
+import { PRIMARY_WINDOW_SECONDS, WEEKLY_WINDOW_SECONDS, usageWindows } from "./usage-windows.js";
 import type { ExtractedAuth, RotationPolicy, StoredAccount, StoreFile } from "./types.js";
 
 export type AccountMatchReason = "fingerprint" | "accountId";
 export type RotationDecisionReason =
   | "recommended"
-  | "rotate"
   | "fallback"
   | "keep-current"
   | "no-eligible-account";
@@ -154,12 +154,12 @@ export function upsertAccount(
 
 export function sortByRecommendation(accounts: StoredAccount[]) {
   return [...accounts].sort((left, right) => {
-    const leftWeekly = left.usage?.rateLimit?.secondaryWindow?.usedPercent ?? 999;
-    const rightWeekly = right.usage?.rateLimit?.secondaryWindow?.usedPercent ?? 999;
+    const leftWeekly = usageWindows(left.usage?.rateLimit).weekly?.usedPercent ?? 999;
+    const rightWeekly = usageWindows(right.usage?.rateLimit).weekly?.usedPercent ?? 999;
     if (leftWeekly !== rightWeekly) return leftWeekly - rightWeekly;
 
-    const leftPrimary = left.usage?.rateLimit?.primaryWindow?.usedPercent ?? 999;
-    const rightPrimary = right.usage?.rateLimit?.primaryWindow?.usedPercent ?? 999;
+    const leftPrimary = usageWindows(left.usage?.rateLimit).primary?.usedPercent ?? 999;
+    const rightPrimary = usageWindows(right.usage?.rateLimit).primary?.usedPercent ?? 999;
     if (leftPrimary !== rightPrimary) return leftPrimary - rightPrimary;
 
     return left.alias.localeCompare(right.alias);
@@ -174,12 +174,12 @@ export function sortAccountsForDisplay(accounts: StoredAccount[], currentAlias: 
       return leftCurrent ? -1 : 1;
     }
 
-    const leftWeekly = left.usage?.rateLimit?.secondaryWindow?.usedPercent ?? 999;
-    const rightWeekly = right.usage?.rateLimit?.secondaryWindow?.usedPercent ?? 999;
+    const leftWeekly = usageWindows(left.usage?.rateLimit).weekly?.usedPercent ?? 999;
+    const rightWeekly = usageWindows(right.usage?.rateLimit).weekly?.usedPercent ?? 999;
     if (leftWeekly !== rightWeekly) return leftWeekly - rightWeekly;
 
-    const leftPrimary = left.usage?.rateLimit?.primaryWindow?.usedPercent ?? 999;
-    const rightPrimary = right.usage?.rateLimit?.primaryWindow?.usedPercent ?? 999;
+    const leftPrimary = usageWindows(left.usage?.rateLimit).primary?.usedPercent ?? 999;
+    const rightPrimary = usageWindows(right.usage?.rateLimit).primary?.usedPercent ?? 999;
     if (leftPrimary !== rightPrimary) return leftPrimary - rightPrimary;
 
     return left.alias.localeCompare(right.alias);
@@ -190,18 +190,20 @@ function hasManagedRotationPolicy(policy: RotationPolicy) {
   return policy.preferredAliases.length > 0 || policy.reserveAliases.length > 0;
 }
 
-function isEligibleForHeavyRun(account: StoredAccount, policy: RotationPolicy) {
-  const primaryUsedPercent = account.usage?.rateLimit?.primaryWindow?.usedPercent ?? null;
-  const weeklyUsedPercent = account.usage?.rateLimit?.secondaryWindow?.usedPercent ?? null;
-
-  return (
-    account.usage != null &&
-    account.usage.error == null &&
-    primaryUsedPercent != null &&
-    weeklyUsedPercent != null &&
-    primaryUsedPercent <= policy.heavyRun.maxPrimaryUsedPercent &&
-    weeklyUsedPercent <= policy.heavyRun.maxWeeklyUsedPercent
-  );
+export function isEligibleForHeavyRun(account: StoredAccount, policy: RotationPolicy) {
+  const rateLimit = account.usage?.rateLimit;
+  if (!rateLimit || account.usage?.error != null || !rateLimit.allowed || rateLimit.limitReached) return false;
+  const windows = [rateLimit.primaryWindow, rateLimit.secondaryWindow].filter((window) => window != null);
+  return windows.length > 0 && windows.every((window) => {
+    if (window.usedPercent == null || !Number.isFinite(window.usedPercent)) return false;
+    if (window.limitWindowSeconds === PRIMARY_WINDOW_SECONDS) {
+      return window.usedPercent <= policy.heavyRun.maxPrimaryUsedPercent;
+    }
+    if (window.limitWindowSeconds === WEEKLY_WINDOW_SECONDS) {
+      return window.usedPercent <= policy.heavyRun.maxWeeklyUsedPercent;
+    }
+    return false;
+  });
 }
 
 function filterEligibleAliases(
@@ -246,16 +248,6 @@ function chooseFromPool(
       alias: recommended.alias,
       recommendedAlias: recommended.alias,
       reason: pool === "reserve" ? "fallback" as const : "recommended" as const,
-      pool,
-    };
-  }
-
-  const alternate = accounts.find((account) => account.alias !== currentAlias) ?? null;
-  if (alternate) {
-    return {
-      alias: alternate.alias,
-      recommendedAlias: recommended.alias,
-      reason: pool === "reserve" ? "fallback" as const : "rotate" as const,
       pool,
     };
   }

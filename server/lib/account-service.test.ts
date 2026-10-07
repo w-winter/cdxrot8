@@ -181,13 +181,13 @@ function makeUsage(
             limitReached: false,
             primaryWindow: {
               usedPercent: primaryPercent,
-              limitWindowSeconds: null,
+              limitWindowSeconds: 18000,
               resetAfterSeconds: null,
               resetAt: null,
             },
             secondaryWindow: {
               usedPercent: weeklyPercent,
-              limitWindowSeconds: null,
+              limitWindowSeconds: 604800,
               resetAfterSeconds: null,
               resetAt: null,
             },
@@ -201,13 +201,13 @@ function makeUsage(
   };
 }
 
-test("rotateAccountOnDevice switches to the healthiest non-current account", async () => {
+test("rotateAccountOnDevice switches when another account ranks better", async () => {
   const firstAuth = makeAuthBundle("account-1", "first@example.com");
   const first = buildStoredAccount(firstAuth, "acc1");
-  first.usage = makeUsage(1, 3);
+  first.usage = makeUsage(2, 6);
   const secondAuth = makeAuthBundle("account-2", "second@example.com");
   const second = buildStoredAccount(secondAuth, "acc2");
-  second.usage = makeUsage(2, 6);
+  second.usage = makeUsage(1, 3);
 
   await saveStore(makeStore([first, second]));
   await writeCurrentAuth(firstAuth);
@@ -219,7 +219,7 @@ test("rotateAccountOnDevice switches to the healthiest non-current account", asy
 
   assert.equal(result.changed, true);
   assert.equal(result.selectedAlias, "acc2");
-  assert.equal(result.reason, "rotate");
+  assert.equal(result.reason, "recommended");
   assert.equal(currentAuth.accountId, "account-2");
   assert.equal(rotated?.usageCount, 1);
 });

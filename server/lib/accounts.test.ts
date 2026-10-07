@@ -72,13 +72,13 @@ function makeUsage(overrides: Partial<UsageRecord> & { primaryPercent?: number; 
             limitReached: false,
             primaryWindow: {
               usedPercent: overrides.primaryPercent ?? null,
-              limitWindowSeconds: null,
+              limitWindowSeconds: 18000,
               resetAfterSeconds: null,
               resetAt: null,
             },
             secondaryWindow: {
               usedPercent: overrides.weeklyPercent ?? null,
-              limitWindowSeconds: null,
+              limitWindowSeconds: 604800,
               resetAfterSeconds: null,
               resetAt: null,
             },
@@ -215,7 +215,7 @@ test("accountRequiresReconnect uses structured auth state instead of parsing err
   );
 });
 
-test("selectRotationTarget prefers the healthiest non-current account", () => {
+test("selectRotationTarget keeps the current account when it ranks best", () => {
   const store = makeStore([
     makeAccount({
       alias: "acc1",
@@ -228,9 +228,9 @@ test("selectRotationTarget prefers the healthiest non-current account", () => {
   ]);
 
   assert.deepEqual(selectRotationTarget(store, "acc1"), {
-    alias: "acc2",
+    alias: "acc1",
     recommendedAlias: "acc1",
-    reason: "rotate",
+    reason: "keep-current",
     pool: "default",
   });
 });
@@ -293,4 +293,38 @@ test("recommendedAlias and selectRotationTarget respect preferred and reserve ti
     reason: "fallback",
     pool: "reserve",
   });
+});
+
+test("Team is preferred and a weekly-only Pro account is eligible as reserve", () => {
+  const team = makeAccount({ alias: "team", usage: makeUsage({ primaryPercent: 10, weeklyPercent: 70 }) });
+  const proUsage = makeUsage({ primaryPercent: 20, weeklyPercent: 0 });
+  proUsage.rateLimit!.primaryWindow!.limitWindowSeconds = 604800;
+  proUsage.rateLimit!.secondaryWindow = null;
+  const store = makeStore([team, makeAccount({ alias: "pro", usage: proUsage })]);
+  store.rotationPolicy.preferredAliases = ["team"];
+  store.rotationPolicy.reserveAliases = ["pro"];
+
+  assert.equal(selectRotationTarget(store, "pro").alias, "team");
+  team.usage!.rateLimit!.primaryWindow!.usedPercent = 70;
+  assert.equal(selectRotationTarget(store, "team").alias, "pro");
+  proUsage.rateLimit!.primaryWindow!.usedPercent = 70;
+  assert.equal(selectRotationTarget(store, "team").alias, "pro");
+  proUsage.rateLimit!.primaryWindow!.usedPercent = 81;
+  assert.equal(selectRotationTarget(store, "team").alias, null);
+});
+
+test("selection rejects blocked limits and unrecognized or incomplete windows", () => {
+  const usage = makeUsage({ primaryPercent: 1, weeklyPercent: 1 });
+  const store = makeStore([makeAccount({ usage })]);
+  usage.rateLimit!.allowed = false;
+  assert.equal(selectRotationTarget(store, null).alias, null);
+  usage.rateLimit!.allowed = true;
+  usage.rateLimit!.limitReached = true;
+  assert.equal(selectRotationTarget(store, null).alias, null);
+  usage.rateLimit!.limitReached = false;
+  usage.rateLimit!.primaryWindow!.limitWindowSeconds = null;
+  assert.equal(selectRotationTarget(store, null).alias, null);
+  usage.rateLimit!.primaryWindow = null;
+  usage.rateLimit!.secondaryWindow = null;
+  assert.equal(selectRotationTarget(store, null).alias, null);
 });

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 
 import { CODEX_AUTH_PATH } from "./config.js";
 import type { ExtractedAuth, RawAuthJson, StoredAccount, TokenRefreshResult } from "./types.js";
@@ -31,6 +32,16 @@ function decodeJwtPayload(token: string) {
 
 function claimString(claims: Record<string, unknown> | null, key: string) {
   return getString(claims?.[key]);
+}
+
+const accessTokenClaimsSchema = z.object({
+  exp: z.number(),
+  "https://api.openai.com/auth": z.object({ chatgpt_account_id: z.string().min(1) }),
+});
+
+export function accessTokenIdentity(accessToken: string) {
+  const claims = accessTokenClaimsSchema.parse(decodeJwtPayload(accessToken));
+  return { accountId: claims["https://api.openai.com/auth"].chatgpt_account_id, expires: claims.exp * 1000 };
 }
 
 function extractMetadataFromToken(idToken: string, accessToken: string) {

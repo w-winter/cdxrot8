@@ -1,4 +1,4 @@
-import { readCurrentAuthFile, writeCurrentAuthFile } from "./auth-file.js";
+import { accessTokenIdentity, readCurrentAuthFile, readStoredTokens, writeCurrentAuthFile } from "./auth-file.js";
 import {
   getMatchingAccount,
   matchesCanonicalAccountIdentity,
@@ -249,6 +249,45 @@ export async function readDashboardState() {
 export async function readRotationPolicy() {
   const store = await loadStore();
   return { policy: store.rotationPolicy, accounts: store.accounts.map((account) => account.alias) };
+}
+
+const MINIMUM_TOKEN_VALIDITY_MS = 5 * 60 * 1000;
+
+/** Resolve vault OAuth credentials and refresh expiring tokens under the shared writer lock. */
+export async function readAccountCredential(aliasInput: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const alias = requireAlias(aliasInput);
+  const credentialFor = (account: StoredAccount) => {
+    const tokens = readStoredTokens(account);
+    const identity = accessTokenIdentity(tokens.accessToken);
+    if (identity.accountId !== account.accountId) throw new Error(`Stored identity mismatch for ${alias}`);
+    return {
+      alias,
+      accountId: identity.accountId,
+      access: tokens.accessToken,
+      refresh: tokens.refreshToken,
+      expires: identity.expires,
+    };
+  };
+  const stored = credentialFor(findAccountByAlias(await loadStore(), alias));
+  signal?.throwIfAborted();
+  if (stored.expires > Date.now() + MINIMUM_TOKEN_VALIDITY_MS) return stored;
+
+  return withServiceMutationLock(`resolve-credential:${alias}`, async () => {
+    signal?.throwIfAborted();
+    const store = await loadStore();
+    const account = findAccountByAlias(store, alias);
+    if (credentialFor(account).expires <= Date.now() + MINIMUM_TOKEN_VALIDITY_MS) {
+      await refreshStoredAccount(account, signal);
+      await saveStore(store);
+    }
+    signal?.throwIfAborted();
+    const credential = credentialFor(account);
+    if (credential.expires <= Date.now() + MINIMUM_TOKEN_VALIDITY_MS) {
+      throw new Error(`Refreshed token expires too soon for ${alias}`);
+    }
+    return credential;
+  });
 }
 
 export async function updateRotationPolicy(options: {

@@ -57,7 +57,9 @@ async function fetchWithTimeout(
   try {
     return await fetch(input, {
       ...init,
-      signal: AbortSignal.timeout(OPENAI_REQUEST_TIMEOUT_MS),
+      signal: init.signal
+        ? AbortSignal.any([init.signal, AbortSignal.timeout(OPENAI_REQUEST_TIMEOUT_MS)])
+        : AbortSignal.timeout(OPENAI_REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
     if (error instanceof Error && error.name === "TimeoutError") {
@@ -216,7 +218,7 @@ export async function exchangeAuthorizationCode({
   };
 }
 
-export async function refreshStoredAccount(account: StoredAccount) {
+export async function refreshStoredAccount(account: StoredAccount, signal?: AbortSignal) {
   const { refreshToken } = readStoredTokens(account);
   const response = await fetchWithTimeout(
     `${OPENAI_AUTH_BASE_URL}/oauth/token`,
@@ -232,6 +234,7 @@ export async function refreshStoredAccount(account: StoredAccount) {
         refresh_token: refreshToken,
         scope: "openid profile email",
       }),
+      signal,
     },
     `Token refresh for ${account.alias}`,
   );
