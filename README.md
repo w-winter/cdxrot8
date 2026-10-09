@@ -139,7 +139,7 @@ codex-rotator policy clear
 
 ### Automatic selection in Pi
 
-The Pi extension uses the same vault and rotation policy. It refreshes quotas when a Codex conversation starts, selects an account, and records that account's alias and identity in the session. Follow-up turns, resumed sessions, and child sessions with account-bound context retain their account. Pi resolves credentials from the vault for each request and refreshes expiring tokens under the shared store lock. Its saved login and Codex's device auth file remain separate from this session selection.
+The Pi extension uses the same vault and rotation policy. It refreshes quotas when a Codex conversation starts, selects an account, and records that account's alias and identity in the session. Follow-up turns, resumed sessions, and child sessions with account-bound context retain their account. Before resolving request credentials, Pi refreshes that account's quota and stops if a reported window is exhausted, limits are blocked, or quota information is unavailable. An available extra-credit balance does not make an exhausted account eligible. Use `/codex-auth-use <alias>` to move the conversation to another eligible account. Pi resolves credentials from the vault and refreshes expiring tokens under the shared store lock. Its saved login and Codex's device auth file remain separate from this session selection.
 
 Requires Pi 1.0.2 or later. Register both accounts in Codex Rotator and configure the policy first. From the cloned repository, install the extension into Pi's user directory:
 

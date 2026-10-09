@@ -13,6 +13,7 @@ import type { StoreFile } from "../../server/lib/types.js";
 
 const PROVIDER = "openai-codex";
 const PIN_ENTRY = "codex-rotator-account";
+const EXHAUSTED_USAGE_PERCENT = 100;
 const pinSchema = z.object({ alias: z.string().min(1), accountId: z.string().min(1) });
 const remoteIdentitySchema = z.object({ threadId: z.string(), accountScope: z.string().regex(/^[a-f0-9]{64}$/) });
 type AccountPin = z.infer<typeof pinSchema>;
@@ -86,8 +87,21 @@ export default async function codexAuthRotator(pi: ExtensionAPI) {
   async function credential(signal?: AbortSignal) {
     if (selection.kind === "failed") throw selection.error;
     if (selection.kind !== "selected") throw new Error("Codex account selection has not completed");
-    const resolved = await readAccountCredential(selection.pin.alias, signal);
-    if (resolved.accountId !== selection.pin.accountId) throw new Error(`Pinned account ${selection.pin.alias} has changed identity`);
+    const pin = selection.pin;
+    await refreshAccountLimits({ alias: pin.alias });
+    const store = await loadStore();
+    const account = store.accounts.find((account) => account.alias === pin.alias);
+    const limit = account?.usage?.rateLimit;
+    if (!limit || account.usage?.error != null) {
+      throw new Error(`Quota unavailable for ${pin.alias}; no model request was submitted`);
+    }
+    if (!limit.allowed || limit.limitReached
+      || [limit.primaryWindow, limit.secondaryWindow].some((window) =>
+        window?.usedPercent != null && window.usedPercent >= EXHAUSTED_USAGE_PERCENT)) {
+      throw new Error(`Quota exhausted for ${pin.alias}; use /codex-auth-use <alias> to switch accounts. No model request was submitted`);
+    }
+    const resolved = await readAccountCredential(pin.alias, signal);
+    if (resolved.accountId !== pin.accountId) throw new Error(`Pinned account ${pin.alias} has changed identity`);
     return resolved;
   }
 

@@ -18,7 +18,7 @@ process.env.PI_OFFLINE = "1";
 
 const { buildExtractedAuthFromTokens, buildStoredAccount } = await import("./lib/auth-file.js");
 const { saveStore } = await import("./lib/store.js");
-const { readAccountCredential } = await import("./lib/account-service.js");
+const { readAccountCredential, refreshAccountLimits } = await import("./lib/account-service.js");
 const originalFetch = globalThis.fetch;
 let teamUsed = 0;
 let proUsed = 20;
@@ -150,6 +150,21 @@ test("new Pi conversations use weekly-only Pro reserve, while a resume keeps its
   await fresh.session.prompt("new conversation");
   assert.deepEqual(sentAccounts, ["pro", "pro", "team"]);
   await fs.writeFile(path.join(root, "rotation-result.json"), JSON.stringify({ accounts: sentAccounts }));
+});
+
+test("an exhausted pinned account cannot submit requests after a quota refresh or resume", async () => {
+  const first = await start();
+  await first.session.prompt("first");
+  teamUsed = 100;
+  await refreshAccountLimits();
+  await first.session.prompt("must not spend extra credits");
+  const resumed = await start(first.manager);
+  await resumed.session.prompt("must not spend extra credits on resume");
+  assert.deepEqual(sentAccounts, ["team"]);
+  assert.match(JSON.stringify(resumed.session.messages), /quota.*exhausted/i);
+  await first.session.prompt("/codex-auth-use pro");
+  await first.session.prompt("continue on Pro");
+  assert.deepEqual(sentAccounts, ["team", "pro"]);
 });
 
 test("a failed Team refresh selects Pro for a new Pi conversation", async () => {
