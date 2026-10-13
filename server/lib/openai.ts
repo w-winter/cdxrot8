@@ -1,3 +1,5 @@
+import { setTimeout as sleep } from "node:timers/promises";
+
 import {
   OPENAI_AUTH_BASE_URL,
   OPENAI_OAUTH_CLIENT_ID,
@@ -273,7 +275,11 @@ export async function refreshStoredAccount(account: StoredAccount, signal?: Abor
   applyTokenRefresh(account, result);
 }
 
-export async function fetchUsageForAccount(account: StoredAccount): Promise<UsageRecord> {
+/** Waits before each retry of a usage read that OpenAI answered with a server error (5xx). */
+const USAGE_SERVER_ERROR_RETRY_DELAYS_MS = [1_000, 2_000];
+
+export async function fetchUsageForAccount(account: StoredAccount, signal?: AbortSignal): Promise<UsageRecord> {
+  signal?.throwIfAborted();
   const { accessToken, accountId } = readStoredTokens(account);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
@@ -285,11 +291,13 @@ export async function fetchUsageForAccount(account: StoredAccount): Promise<Usag
     headers["ChatGPT-Account-Id"] = accountId;
   }
 
-  const response = await fetchWithTimeout(
-    OPENAI_USAGE_URL,
-    { headers },
-    `Usage request for ${account.alias}`,
-  );
+  let response = await fetchWithTimeout(OPENAI_USAGE_URL, { headers, signal }, `Usage request for ${account.alias}`);
+  for (const delay of USAGE_SERVER_ERROR_RETRY_DELAYS_MS) {
+    if (response.status < 500) break;
+    await response.body?.cancel();
+    await sleep(delay, undefined, { signal });
+    response = await fetchWithTimeout(OPENAI_USAGE_URL, { headers, signal }, `Usage request for ${account.alias}`);
+  }
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
 
   if (!response.ok || !payload) {

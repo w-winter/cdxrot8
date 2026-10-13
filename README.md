@@ -137,11 +137,20 @@ Reset to the default un-tiered behavior:
 codex-rotator policy clear
 ```
 
-### Automatic selection in Pi
+### Account selection in Pi
 
-The Pi extension uses the same vault and rotation policy. It refreshes quotas when a Codex conversation starts, selects an account, and records that account's alias and identity in the session. Follow-up turns, resumed sessions, and child sessions with account-bound context retain their account. Before resolving request credentials, Pi refreshes that account's quota and stops if a reported window is exhausted, limits are blocked, or quota information is unavailable. An available extra-credit balance does not make an exhausted account eligible. Use `/codex-auth-use <alias>` to move the conversation to another eligible account. Pi resolves credentials from the vault and refreshes expiring tokens under the shared store lock. Its saved login and Codex's device auth file remain separate from this session selection.
+The Pi extension picks a stored account for each conversation and moves the conversation when that account can no longer take work. It follows the rotation policy:
 
-Requires Pi 1.0.2 or later. Register both accounts in Codex Rotator and configure the policy first. From the cloned repository, install the extension into Pi's user directory:
+- A new conversation starts on the first preferred account, in policy order, that is within the policy's `--max-primary-used-percent` and `--max-weekly-used-percent` thresholds. If none is, it starts on the first reserve account that is not exhausted.
+- Before each request, the extension reads the quota of the conversation's account from OpenAI. A preferred account can take the request while it is within the thresholds. A reserve account can take it until a window is exhausted or its limits are blocked. A usage read that gets a server error from OpenAI is retried twice, after one and then two seconds. An account whose quota still cannot be read cannot take the request, and an available extra-credit balance does not make an exhausted account eligible.
+- When the conversation's account cannot take a request, the conversation moves to the first account in policy order that can, and stays there. It does not move back when a preferred account recovers, which keeps its prompt cache warm.
+- When no account can take the request, the extension stops it before anything is sent.
+
+A move keeps the session ID, transcript, and saved compaction checkpoints. The account is recorded in the session, so follow-up turns, resumed sessions, and forks keep it. A child session that shares remote context with its parent uses the account that owns that context, and stops instead of moving. Without a rotation policy, conversations use Pi's saved login. With zero or one stored account, every conversation uses Pi's normal provider authentication from its next turn.
+
+The quota reads do not write the vault, so parallel Pi sessions and `codex-rotator` commands do not lock each other out. The extension locks the vault only to refresh a token that expires within five minutes; while another process holds the lock, conversations keep using the current token until it expires. Pi's saved login and Codex's device auth file stay separate from these choices.
+
+Requires Pi 1.0.2 or later. Register the accounts in Codex Rotator first. From the cloned repository, install the extension into Pi's user directory:
 
 ```bash
 mkdir -p "$HOME/.pi/agent/extensions/codex-auth-rotator"
@@ -149,11 +158,11 @@ node --input-type=module -e 'console.log(`export { default } from ${JSON.stringi
 printf '{"enabled":true}\n' > "$HOME/.pi/agent/extensions/codex-auth-rotator/config.json"
 ```
 
-Run `/reload` in Pi. An existing conversation retains its current account; `/new` starts a conversation selected under the policy. The status shows `Codex account: <alias>`. `/codex-auth-rotate` refreshes quotas and reports the conversation's account. New conversations stop with an error if no account meets the policy.
+Run `/reload` in Pi. To move a conversation by hand, wait for its current run to finish and enter `/codex-auth-use <alias>`. The command accepts an account that can take work under the rules above. It keeps the session ID, transcript, and saved compaction checkpoints, and reloads extensions to close connections opened with the previous account. A conversation moved by hand still moves on when its account can no longer take work.
 
-To switch an existing conversation, wait for its current run to finish and enter `/codex-auth-use <alias>`. The command checks the target account's quota, retains the session ID, transcript, and saved compaction checkpoints, and reloads extensions to clear the previous account's transport state. Other Pi processes keep their accounts. If a provider request fails after switching, `/codex-auth-use <original-alias>` selects the previous account again. Shared remote context stays bound to its owning account.
+The status shows `Codex account: <alias>`, and a notification names both accounts when a conversation moves. `/codex-auth-rotate` refreshes the stored quotas of every account and reports the conversation's account.
 
-The configuration contains `enabled`; account aliases and thresholds belong to `codex-rotator policy`. `CODEX_ROTATOR_PI_CONFIG` selects a different extension configuration file.
+The configuration contains `enabled`; the thresholds belong to `codex-rotator policy`. `CODEX_ROTATOR_PI_CONFIG` selects a different extension configuration file.
 
 ### Automatic selection for Codex CLI launches
 

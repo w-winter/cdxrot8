@@ -17,18 +17,20 @@ process.env.CODEX_ROTATOR_PI_CONFIG = path.join(root, "config.json");
 process.env.PI_OFFLINE = "1";
 
 const { buildExtractedAuthFromTokens, buildStoredAccount } = await import("./lib/auth-file.js");
-const { saveStore } = await import("./lib/store.js");
-const { readAccountCredential, refreshAccountLimits } = await import("./lib/account-service.js");
+const { loadStore, saveStore } = await import("./lib/store.js");
+const { withMutationLock } = await import("./lib/mutation-lock.js");
+const { readAccountCredential, readAccountUsage } = await import("./lib/account-service.js");
 const originalFetch = globalThis.fetch;
 let teamUsed = 0;
 let proUsed = 20;
 let teamError = false;
+let proOutagesRemaining = 0;
 let rejectTeamCheckpoint = false;
 const sentAccounts: string[] = [];
 const sessions: Awaited<ReturnType<typeof createAgentSession>>["session"][] = [];
 
-function token(accountId: string) {
-  return `header.${Buffer.from(JSON.stringify({ exp: 2_000_000_000, "https://api.openai.com/auth": {
+function token(accountId: string, exp = 2_000_000_000) {
+  return `header.${Buffer.from(JSON.stringify({ exp, "https://api.openai.com/auth": {
     chatgpt_account_id: accountId,
   } })).toString("base64url")}.signature`;
 }
@@ -42,6 +44,7 @@ beforeEach(async () => {
   teamUsed = 0;
   proUsed = 20;
   teamError = false;
+  proOutagesRemaining = 0;
   rejectTeamCheckpoint = false;
   await fs.writeFile(process.env.CODEX_ROTATOR_PI_CONFIG!, JSON.stringify({ enabled: true }));
   const accounts = ["team", "pro"].map((alias) => buildStoredAccount(buildExtractedAuthFromTokens({
@@ -49,11 +52,15 @@ beforeEach(async () => {
   }), alias));
   await saveStore({ version: 1, thresholds: { notifyPercent: 80 }, lastSyncedAt: null, accounts,
     rotationPolicy: { preferredAliases: ["team"], reserveAliases: ["pro"],
-      heavyRun: { maxPrimaryUsedPercent: 60, maxWeeklyUsedPercent: 80 } } });
+      heavyRun: { maxPrimaryUsedPercent: 95, maxWeeklyUsedPercent: 95 } } });
   globalThis.fetch = async (url, init) => {
     assert.match(String(url), /\/wham\/usage$/);
     const id = new Headers(init?.headers).get("ChatGPT-Account-Id");
     if (id === "team" && teamError) return new Response("", { status: 500 });
+    if (id === "pro" && proOutagesRemaining > 0) {
+      proOutagesRemaining -= 1;
+      return new Response("", { status: 503 });
+    }
     return Response.json({ plan_type: id === "team" ? "team" : "pro", rate_limit: {
       allowed: true, limit_reached: false,
       primary_window: { used_percent: id === "team" ? teamUsed : proUsed,
@@ -68,10 +75,12 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
+const SAVED_LOGIN_VALIDITY_MS = 24 * 60 * 60 * 1000;
+
 async function start(manager = SessionManager.inMemory(root)) {
   const credentials = new InMemoryCredentialStore();
   await credentials.modify("openai-codex", async () => ({
-    type: "oauth", access: token("pro"), refresh: "pro-refresh", expires: 1,
+    type: "oauth", access: token("pro"), refresh: "pro-refresh", expires: Date.now() + SAVED_LOGIN_VALIDITY_MS,
   }));
   const runtime = await ModelRuntime.create({ credentials, modelsPath: path.join(root, "models.json") });
   const model = runtime.getModels("openai-codex")[0];
@@ -127,65 +136,106 @@ async function start(manager = SessionManager.inMemory(root)) {
   return { session, credentials, manager };
 }
 
-test("Pi sends Team credentials and keeps its account across turns without changing the saved login", async () => {
+test("new conversations start on the preferred account and on the reserve once it passes its limit", async () => {
+  const first = await start();
+  await first.session.prompt("first conversation");
+  teamUsed = 96;
+  const second = await start();
+  await second.session.prompt("second conversation");
+  assert.deepEqual(sentAccounts, ["team", "pro"]);
+});
+
+test("a conversation moves to the reserve when its account passes its limit, keeps its history, and stays there", async () => {
+  proUsed = 97;
+  const { session, manager } = await start();
+  await session.prompt("first on Team");
+  const id = manager.getSessionId();
+  const transcript = structuredClone(session.messages.filter((message) => message.role !== "system"));
+  teamUsed = 96;
+  await session.prompt("Team is past its limit");
+  teamUsed = 10;
+  await session.prompt("Team has recovered");
+  assert.deepEqual(sentAccounts, ["team", "pro", "pro"]);
+  assert.equal(manager.getSessionId(), id);
+  assert.deepEqual(session.messages.filter((message) => message.role !== "system").slice(0, transcript.length), transcript);
+});
+
+test("an unreadable quota moves the conversation instead of sending on that account", async () => {
+  const { session } = await start();
+  await session.prompt("first on Team");
+  teamError = true;
+  await session.prompt("Team quota cannot be read");
+  assert.deepEqual(sentAccounts, ["team", "pro"]);
+});
+
+test("a resumed conversation keeps the account it moved to", async () => {
+  const first = await start();
+  await first.session.prompt("first on Team");
+  teamUsed = 100;
+  await first.session.prompt("moves to Pro");
+  teamUsed = 0;
+  const resumed = await start(first.manager);
+  await resumed.session.prompt("resumed");
+  assert.deepEqual(sentAccounts, ["team", "pro", "pro"]);
+});
+
+test("nothing is sent when no account can take the request", async () => {
+  const { session } = await start();
+  await session.prompt("first on Team");
+  teamUsed = 96;
+  proUsed = 100;
+  await session.prompt("must not spend extra credits");
+  assert.deepEqual(sentAccounts, ["team"]);
+  assert.match(JSON.stringify(session.messages), /no other stored account can/);
+});
+
+test("conversations choose and change accounts while another process holds the vault lock", async () => {
+  await withMutationLock("refresh-limits:pro", async () => {
+    const children = await Promise.all([start(), start()]);
+    await Promise.all(children.map(({ session }) => session.prompt("start under the lock")));
+    teamUsed = 96;
+    await Promise.all(children.map(({ session }) => session.prompt("move under the lock")));
+  });
+  assert.deepEqual(sentAccounts, ["team", "team", "pro", "pro"]);
+});
+
+test("without a rotation policy, conversations use Pi's saved login", async () => {
+  const store = await loadStore();
+  store.rotationPolicy = { ...store.rotationPolicy, preferredAliases: [], reserveAliases: [] };
+  await saveStore(store);
+  globalThis.fetch = async () => { throw new Error("Conversations without a policy must not read rotator quotas"); };
+  const { session } = await start();
+  await session.prompt("use the saved login");
+  assert.deepEqual(sentAccounts, ["pro"]);
+});
+
+test("a manually chosen account sends its credentials across turns without changing the saved login", async () => {
   const { session, credentials } = await start();
+  await session.prompt("/codex-auth-use pro");
   await session.prompt("first");
-  teamUsed = 90;
+  proUsed = 90;
   await session.prompt("follow-up");
-  assert.deepEqual(sentAccounts, ["team", "team"]);
+  assert.deepEqual(sentAccounts, ["pro", "pro"]);
   const credential = await credentials.read("openai-codex");
   assert.equal(credential?.type, "oauth");
   assert.equal(accountId(credential.access), "pro");
   await assert.rejects(fs.access(process.env.CODEX_SWITCHER_AUTH_PATH!));
 });
 
-test("new Pi conversations use weekly-only Pro reserve, while a resume keeps its original account", async () => {
-  teamUsed = 90;
-  const first = await start();
-  await first.session.prompt("first");
-  teamUsed = 0;
-  const resumed = await start(first.manager);
-  await resumed.session.prompt("resume");
-  const fresh = await start();
-  await fresh.session.prompt("new conversation");
-  assert.deepEqual(sentAccounts, ["pro", "pro", "team"]);
-  await fs.writeFile(path.join(root, "rotation-result.json"), JSON.stringify({ accounts: sentAccounts }));
-});
-
-test("an exhausted pinned account cannot submit requests after a quota refresh or resume", async () => {
-  const first = await start();
-  await first.session.prompt("first");
-  teamUsed = 100;
-  await refreshAccountLimits();
-  await first.session.prompt("must not spend extra credits");
-  const resumed = await start(first.manager);
-  await resumed.session.prompt("must not spend extra credits on resume");
-  assert.deepEqual(sentAccounts, ["team"]);
-  assert.match(JSON.stringify(resumed.session.messages), /quota.*exhausted/i);
-  await first.session.prompt("/codex-auth-use pro");
-  await first.session.prompt("continue on Pro");
+test("removing alternatives from a running session stops rotator auth mutations", async () => {
+  const { session } = await start();
+  await session.prompt("first on Team");
+  const store = await loadStore();
+  store.accounts = store.accounts.filter((account) => account.alias === "pro");
+  await saveStore(store);
+  globalThis.fetch = async () => { throw new Error("Single-account auth must not refresh rotator quotas"); };
+  await withMutationLock("dashboard-refresh", async () => {
+    await session.prompt("continue using normal Pi authentication");
+  });
   assert.deepEqual(sentAccounts, ["team", "pro"]);
 });
 
-test("a failed Team refresh selects Pro for a new Pi conversation", async () => {
-  teamError = true;
-  const { session } = await start();
-  await session.prompt("first");
-  assert.deepEqual(sentAccounts, ["pro"]);
-});
-
-test("no safe account blocks a new Pi request instead of using the saved login", async () => {
-  teamUsed = proUsed = 90;
-  const { session } = await start();
-  await session.prompt("first");
-  assert.deepEqual(sentAccounts, []);
-  assert.match(session.getLastAssistantText() ?? JSON.stringify(session.messages), /No eligible|No safe/);
-  teamUsed = 0;
-  await session.prompt("retry after quota recovery");
-  assert.deepEqual(sentAccounts, ["team"]);
-});
-
-test("a child with account-bound context retains its parent's account", async () => {
+test("a child with account-bound context keeps its parent's account and stops rather than moving", async () => {
   const manager = SessionManager.inMemory(root);
   manager.appendCustomEntry("codex-context-agent", {
     threadId: manager.getSessionId(), accountScope: createHash("sha256").update("pro").digest("hex"),
@@ -194,31 +244,28 @@ test("a child with account-bound context retains its parent's account", async ()
   await session.prompt("use parent context");
   await session.prompt("/codex-auth-use team");
   await session.prompt("after refused switch");
+  proUsed = 100;
+  await session.prompt("must not move away from its context");
   assert.deepEqual(sentAccounts, ["pro", "pro"]);
+  assert.match(JSON.stringify(session.messages), /shared context belongs to it/);
 });
 
-test("switching one existing Pi conversation retains its transcript and leaves another conversation on Pro", async () => {
-  teamUsed = 90;
+test("switching one existing Pi conversation retains its transcript and leaves another conversation on its account", async () => {
   const first = await start();
   const second = await start();
   await first.session.prompt("keep this existing conversation");
-  await second.session.prompt("this conversation stays on Pro");
+  await second.session.prompt("this conversation stays on Team");
   const id = first.manager.getSessionId();
   const transcript = structuredClone(first.session.messages.filter((message) => message.role !== "system"));
-  teamUsed = 0;
-  await first.session.prompt("/codex-auth-use team");
+  await first.session.prompt("/codex-auth-use pro");
   assert.equal(first.manager.getSessionId(), id);
   assert.deepEqual(first.session.messages.filter((message) => message.role !== "system"), transcript);
-  await first.session.prompt("continue on Team");
-  await second.session.prompt("continue on Pro");
-  assert.deepEqual(sentAccounts, ["pro", "pro", "team", "pro"]);
-  await fs.writeFile(path.join(root, "existing-session-switch.json"), JSON.stringify({
-    accounts: sentAccounts, sessionIdPreserved: true, transcriptPreserved: true,
-  }));
+  await first.session.prompt("continue on Pro");
+  await second.session.prompt("continue on Team");
+  assert.deepEqual(sentAccounts, ["team", "team", "pro", "team"]);
 });
 
-test("switching accounts with an encrypted checkpoint preserves the checkpoint without an override", async () => {
-  teamUsed = 90;
+test("switching accounts with an encrypted checkpoint preserves the checkpoint", async () => {
   const { session, manager } = await start();
   await session.prompt("existing history");
   const firstMessage = manager.getBranch().find((entry) => entry.type === "message")!;
@@ -228,12 +275,40 @@ test("switching accounts with an encrypted checkpoint preserves the checkpoint w
   });
   const checkpoints = structuredClone(manager.getBranch().filter((entry) => entry.type === "compaction"));
   const id = manager.getSessionId();
-  teamUsed = 0;
-  await session.prompt("/codex-auth-use team");
+  await session.prompt("/codex-auth-use pro");
   assert.equal(manager.getSessionId(), id);
   assert.deepEqual(manager.getBranch().filter((entry) => entry.type === "compaction"), checkpoints);
-  await session.prompt("continue on Team with the checkpoint");
-  assert.deepEqual(sentAccounts, ["pro", "team"]);
+  await session.prompt("continue on Pro with the checkpoint");
+  assert.deepEqual(sentAccounts, ["team", "pro"]);
+});
+
+test("a token another process is refreshing keeps serving until it expires", async () => {
+  const expiresInTwoMinutes = Math.floor(Date.now() / 1000) + 120;
+  const store = await loadStore();
+  store.accounts = store.accounts.map((account) => account.alias !== "team" ? account : buildStoredAccount(
+    buildExtractedAuthFromTokens({ accessToken: token("team", expiresInTwoMinutes), refreshToken: "team-refresh",
+      idToken: token("team", expiresInTwoMinutes), accountId: "team" }), "team"));
+  await saveStore(store);
+  await withMutationLock("resolve-credential:team", async () => {
+    const { session } = await start();
+    await session.prompt("while another process refreshes Team's token");
+  });
+  assert.deepEqual(sentAccounts, ["team"]);
+});
+
+test("a brief usage-endpoint outage does not stop a request", async () => {
+  teamUsed = 96;
+  const { session } = await start();
+  await session.prompt("Team is past its limit");
+  proOutagesRemaining = 1;
+  await session.prompt("Pro's next quota read fails once");
+  assert.deepEqual(sentAccounts, ["pro", "pro"]);
+});
+
+test("quota reads honor cancellation", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(readAccountUsage("team", controller.signal), { name: "AbortError" });
 });
 
 test("credential resolution honors cancellation", async () => {
@@ -243,8 +318,8 @@ test("credential resolution honors cancellation", async () => {
 });
 
 test("a rejected encrypted checkpoint request can switch back without rewriting the checkpoint", async () => {
-  teamUsed = 90;
   const { session, manager } = await start();
+  await session.prompt("/codex-auth-use pro");
   await session.prompt("existing history");
   const firstMessage = manager.getBranch().find((entry) => entry.type === "message")!;
   manager.appendCompaction("[OpenAI native compaction checkpoint]", firstMessage.id, 1, {
@@ -253,7 +328,6 @@ test("a rejected encrypted checkpoint request can switch back without rewriting 
   });
   const checkpoints = structuredClone(manager.getBranch().filter((entry) => entry.type === "compaction"));
   const id = manager.getSessionId();
-  teamUsed = 0;
   await session.prompt("/codex-auth-use team");
   rejectTeamCheckpoint = true;
   await session.prompt("test the checkpoint on Team");
@@ -263,7 +337,4 @@ test("a rejected encrypted checkpoint request can switch back without rewriting 
   assert.deepEqual(sentAccounts, ["pro", "team", "pro"]);
   assert.equal(manager.getSessionId(), id);
   assert.deepEqual(manager.getBranch().filter((entry) => entry.type === "compaction"), checkpoints);
-  await fs.writeFile(path.join(root, "encrypted-switch-result.json"), JSON.stringify({
-    accounts: sentAccounts, checkpointUnchanged: true, sessionIdPreserved: true,
-  }));
 });

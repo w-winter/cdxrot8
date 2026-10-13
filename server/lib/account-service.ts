@@ -273,21 +273,34 @@ export async function readAccountCredential(aliasInput: string, signal?: AbortSi
   signal?.throwIfAborted();
   if (stored.expires > Date.now() + MINIMUM_TOKEN_VALIDITY_MS) return stored;
 
-  return withServiceMutationLock(`resolve-credential:${alias}`, async () => {
-    signal?.throwIfAborted();
-    const store = await loadStore();
-    const account = findAccountByAlias(store, alias);
-    if (credentialFor(account).expires <= Date.now() + MINIMUM_TOKEN_VALIDITY_MS) {
-      await refreshStoredAccount(account, signal);
-      await saveStore(store);
+  try {
+    return await withServiceMutationLock(`resolve-credential:${alias}`, async () => {
+      signal?.throwIfAborted();
+      const store = await loadStore();
+      const account = findAccountByAlias(store, alias);
+      if (credentialFor(account).expires <= Date.now() + MINIMUM_TOKEN_VALIDITY_MS) {
+        await refreshStoredAccount(account, signal);
+        await saveStore(store);
+      }
+      signal?.throwIfAborted();
+      const credential = credentialFor(account);
+      if (credential.expires <= Date.now() + MINIMUM_TOKEN_VALIDITY_MS) {
+        throw new Error(`Refreshed token expires too soon for ${alias}`);
+      }
+      return credential;
+    });
+  } catch (error) {
+    // Another process holds the lock, usually refreshing this token; it stays usable until it expires.
+    if (error instanceof AccountServiceError && error.code === "OPERATION_IN_PROGRESS" && stored.expires > Date.now()) {
+      return stored;
     }
-    signal?.throwIfAborted();
-    const credential = credentialFor(account);
-    if (credential.expires <= Date.now() + MINIMUM_TOKEN_VALIDITY_MS) {
-      throw new Error(`Refreshed token expires too soon for ${alias}`);
-    }
-    return credential;
-  });
+    throw error;
+  }
+}
+
+/** Fetch an account's current usage without saving it, so callers never contend for the vault lock. */
+export async function readAccountUsage(aliasInput: string, signal?: AbortSignal) {
+  return fetchUsageForAccount(findAccountByAlias(await loadStore(), requireAlias(aliasInput)), signal);
 }
 
 export async function updateRotationPolicy(options: {
