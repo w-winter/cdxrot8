@@ -23,7 +23,8 @@ export type AccountServiceErrorCode =
   | "ACCOUNT_NOT_FOUND"
   | "NO_MATCHING_ACCOUNTS"
   | "OPERATION_IN_PROGRESS"
-  | "REAUTH_ACCOUNT_MISMATCH";
+  | "REAUTH_ACCOUNT_MISMATCH"
+  | "TOKEN_REFRESH_FAILED";
 
 export class AccountServiceError extends Error {
   code: AccountServiceErrorCode;
@@ -516,12 +517,31 @@ export async function refreshAccountTokens(options?: { alias?: string | null }) 
   return withServiceMutationLock(alias ? `refresh-tokens:${alias}` : "refresh-tokens:all", async () => {
     const store = await loadStore();
     const targets = selectTargetAccounts(store, alias);
+    const errors: string[] = [];
 
     await runWithConcurrency(targets, MAX_PARALLEL_ACCOUNT_REFRESH, async (account) => {
-      await refreshStoredAccount(account);
+      try {
+        await refreshStoredAccount(account);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Token refresh failed";
+        const authState =
+          error instanceof OpenAiRequestError
+          && error.operation === "token-refresh"
+          && (error.status === 401 || error.status === 403)
+            ? "reconnect-required"
+            : "unknown";
+        account.usage = buildFailedUsage(account, message, authState);
+        errors.push(`${account.alias}: ${message}`);
+      }
     });
 
     await saveStore(store);
+    if (errors.length > 0) {
+      throw new AccountServiceError(
+        "TOKEN_REFRESH_FAILED",
+        `Token refresh: ${targets.length - errors.length} succeeded, ${errors.length} failed\n${errors.join("\n")}`,
+      );
+    }
     return { store, refreshedAliases: targets.map((account) => account.alias) };
   });
 }

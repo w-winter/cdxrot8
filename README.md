@@ -93,6 +93,8 @@ codex-rotator refresh limits --alias <alias>
 
 `list` shows the stored aliases and account metadata. `rotate` selects the healthiest eligible account under the rotation policy and changes device auth only when a different account is selected. `policy show`, `policy set`, and `policy clear` manage that policy. `limits` shows the cached usage snapshot for one or all accounts. `sync` stores the current device auth into the encrypted vault and refreshes that account's limits. `use` writes a stored account back into the live Codex `auth.json` on this device. OAuth add-account remains dashboard/browser-driven.
 
+`refresh tokens --all` attempts every stored account and saves successful refreshes even when another account fails. If any refresh fails, the command exits with code 1 and reports the failed aliases on stderr. For a 401 or 403 token refresh error, use `Reconnect` on that alias in the dashboard to sign in again.
+
 Pass `--json` to any CLI command to emit machine-readable JSON on stdout. In JSON mode, refresh progress and errors stay on stderr so stdout remains safe to pipe into `jq`.
 
 ```bash

@@ -3,23 +3,26 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test, { afterEach, beforeEach } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "codex-rotator-account-service-"));
 process.env.CODEX_SWITCHER_HOME = path.join(testRoot, "home");
 process.env.CODEX_SWITCHER_AUTH_PATH = path.join(testRoot, "device", "auth.json");
 
-const { buildExtractedAuthFromTokens, readCurrentAuthFile, buildStoredAccount } = await import("./auth-file.js");
+const { buildExtractedAuthFromTokens, readCurrentAuthFile, buildStoredAccount, readStoredTokens } = await import("./auth-file.js");
+const { runCli } = await import("../cli.js");
 const {
   AccountServiceError,
   activateAccountOnDevice,
   readRotationPolicy,
   reconnectStoredAccount,
   refreshAccountLimits,
+  refreshAccountTokens,
   rotateAccountOnDevice,
   syncCurrentDeviceAuth,
   updateRotationPolicy,
 } = await import("./account-service.js");
-const { withMutationLock } = await import("./mutation-lock.js");
+const { MutationLockBusyError, withMutationLock } = await import("./mutation-lock.js");
 const { loadStore, saveStore } = await import("./store.js");
 const { CODEX_AUTH_PATH } = await import("./config.js");
 import type { StoreFile } from "./types.js";
@@ -164,6 +167,78 @@ test("refreshAccountLimits aggregates failures instead of throwing per-account u
   assert.equal(result.failed, 1);
   assert.equal(result.errors[0]?.alias, "acc2");
   assert.match(failedAccount?.usage?.error ?? "", /Usage request failed/);
+});
+
+test("refresh tokens reports rejected accounts and saves successful tokens in text and JSON modes", async () => {
+  for (const flags of [[], ["--json"]]) {
+    const first = buildStoredAccount(makeAuthBundle("account-1", "first@example.com"), "acc1");
+    const second = buildStoredAccount(makeAuthBundle("account-2", "second@example.com"), "acc2");
+    await saveStore(makeStore([first, second]));
+    const next = makeAuthBundle("account-2", "second@example.com");
+
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body));
+      return body.refresh_token === "account-1-refresh-token"
+        ? jsonResponse(401, { error: { code: "refresh_token_reused" } })
+        : jsonResponse(200, {
+            access_token: next.accessToken,
+            refresh_token: "rotated-refresh-token",
+            id_token: next.idToken,
+          });
+    };
+
+    let stdout = "";
+    let stderr = "";
+    const exitCode = await runCli(["refresh", "tokens", "--all", ...flags], {
+      stdout: { write: (chunk) => { stdout += chunk; } },
+      stderr: { write: (chunk) => { stderr += chunk; } },
+    });
+    const stored = await loadStore();
+    assert.equal(exitCode, 1);
+    assert.equal(stdout, "");
+    assert.match(stderr, /1 succeeded, 1 failed/);
+    assert.match(stderr, /acc1/);
+    assert.match(stderr, /Reconnect 'acc1' in the dashboard/);
+    if (flags.length > 0) assert.equal(JSON.parse(stderr).error.code, "TOKEN_REFRESH_FAILED");
+    assert.equal(stored.accounts[0]?.usage?.authState, "reconnect-required");
+    assert.equal(readStoredTokens(stored.accounts[0]!).refreshToken, "account-1-refresh-token");
+    assert.equal(readStoredTokens(stored.accounts[1]!).refreshToken, "rotated-refresh-token");
+    assert.doesNotMatch(stderr, /account-1-refresh-token|rotated-refresh-token/);
+  }
+});
+
+test("refreshAccountTokens holds the writer lock until pending refreshes are saved after a failure", async () => {
+  const first = buildStoredAccount(makeAuthBundle("account-1", "first@example.com"), "acc1");
+  const second = buildStoredAccount(makeAuthBundle("account-2", "second@example.com"), "acc2");
+  await saveStore(makeStore([first, second]));
+  const next = makeAuthBundle("account-2", "second@example.com");
+  let finishSlow!: () => void;
+  let startSlow!: () => void;
+  const slow = new Promise<void>((resolve) => { finishSlow = resolve; });
+  const slowStarted = new Promise<void>((resolve) => { startSlow = resolve; });
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.refresh_token === "account-1-refresh-token") return jsonResponse(401, {});
+    startSlow();
+    await slow;
+    return jsonResponse(200, {
+      access_token: next.accessToken,
+      refresh_token: "rotated-refresh-token",
+      id_token: next.idToken,
+    });
+  };
+
+  const refresh = assert.rejects(refreshAccountTokens(), /Token refresh/);
+  try {
+    await slowStarted;
+    await setImmediate();
+    await assert.rejects(withMutationLock("other-writer", async () => {}), MutationLockBusyError);
+  } finally {
+    finishSlow();
+    await refresh;
+    await setImmediate();
+  }
+  assert.equal(readStoredTokens((await loadStore()).accounts[1]!).refreshToken, "rotated-refresh-token");
 });
 
 function makeUsage(

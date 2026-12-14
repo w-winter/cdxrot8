@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
 
 import {
   OPENAI_AUTH_BASE_URL,
@@ -22,6 +23,8 @@ type RawWindow = {
   reset_after_seconds?: number | null;
   reset_at?: number | null;
 };
+
+const tokenRefreshErrorSchema = z.object({ error_description: z.string().optional() }).nullable();
 
 export class OpenAiRequestError extends Error {
   operation: "usage" | "token-refresh" | "oauth-exchange";
@@ -243,10 +246,14 @@ export async function refreshStoredAccount(account: StoredAccount, signal?: Abor
 
   const payload = (await response.json().catch(() => null)) as Record<string, unknown> | null;
   if (!response.ok || !payload) {
+    const errorDescription = tokenRefreshErrorSchema.parse(payload)?.error_description;
+    const reconnectHint = response.status === 401 || response.status === 403
+      ? `. Reconnect '${account.alias}' in the dashboard.`
+      : "";
     throw new OpenAiRequestError(
       "token-refresh",
       response.status,
-      `Token refresh failed (${response.status})${payload && typeof payload.error_description === "string" ? `: ${payload.error_description}` : ""}`,
+      `Token refresh failed (${response.status})${errorDescription ? `: ${errorDescription}` : ""}${reconnectHint}`,
     );
   }
 
