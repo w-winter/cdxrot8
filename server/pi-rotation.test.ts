@@ -133,8 +133,19 @@ async function start(manager = SessionManager.inMemory(root)) {
       switchSession: async () => { throw new Error("Unexpected session replacement"); },
     },
   });
-  return { session, credentials, manager };
+  return { session, credentials, manager, runtime, testProvider };
 }
+
+test("the native provider keeps ownership during rotation and uses its saved login after shutdown", async () => {
+  const { session, runtime, testProvider } = await start();
+  await session.prompt("send on the preferred account");
+  assert.deepEqual(sentAccounts, ["team"]);
+  assert.equal(runtime.getRegisteredNativeProvider("openai-codex"), testProvider);
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+  const auth = await runtime.getAuth("openai-codex");
+  assert.ok(auth?.auth.apiKey);
+  assert.equal(accountId(auth.auth.apiKey), "pro");
+});
 
 test("new conversations start on the preferred account and on the reserve once it passes its limit", async () => {
   const first = await start();

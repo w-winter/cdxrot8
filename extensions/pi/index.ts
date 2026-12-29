@@ -4,7 +4,6 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Provider } from "@earendil-works/pi-ai";
 import { z } from "zod";
 import { accessTokenIdentity } from "../../server/lib/auth-file.js";
 import { readAccountCredential, readAccountUsage, refreshAccountLimits } from "../../server/lib/account-service.js";
@@ -137,7 +136,7 @@ export default async function codexAuthRotator(pi: ExtensionAPI) {
   if (!config.enabled) return;
 
   let selection: Selection = { kind: "unselected" };
-  let originalProvider: Provider | null = null;
+  let restoreAuth: (() => void) | undefined;
   let ui: ExtensionContext["ui"] | null = null;
 
   /**
@@ -170,10 +169,8 @@ export default async function codexAuthRotator(pi: ExtensionAPI) {
   }
 
   function restoreNormalAuth(ctx: ExtensionContext) {
-    if (originalProvider) {
-      pi.registerProvider(originalProvider);
-      originalProvider = null;
-    }
+    restoreAuth?.();
+    restoreAuth = undefined;
     selection = { kind: "unselected" };
     ctx.ui.setStatus(STATUS_KEY, undefined);
   }
@@ -188,7 +185,6 @@ export default async function codexAuthRotator(pi: ExtensionAPI) {
     if (selection.kind === "selected" && selection.sessionId === sessionId) return true;
     const provider = ctx.modelRegistry.getRegisteredNativeProvider(PROVIDER) ?? ctx.modelRegistry.getProvider(PROVIDER);
     if (!provider?.auth.oauth) throw new Error("Codex rotation requires an OAuth-capable Codex provider");
-    const oauth = provider.auth.oauth;
     ui = ctx.ui;
     selection = { kind: "selecting", sessionId };
 
@@ -221,42 +217,46 @@ export default async function codexAuthRotator(pi: ExtensionAPI) {
       ctx.ui.notify(failure.message, "error");
     }
 
-    // Request auth comes from the session's pin; the saved Pi login remains its own account.
-    if (!originalProvider) originalProvider = provider;
-    pi.registerProvider({
-      ...provider,
-      auth: {
-        apiKey: {
-          name: "Codex Rotator",
-          check: async () => ({ type: "oauth", source: "Codex Rotator" }),
-          resolve: async (input) => {
-            if (!await hasRotationAlternatives()) return provider.auth.apiKey?.resolve(input);
-            return { auth: { apiKey: (await credential(input.signal)).access }, source: "Codex Rotator" };
-          },
-        },
-        oauth: {
-          ...provider.auth.oauth,
-          refresh: async (stored, signal) => {
-            if (!await hasRotationAlternatives()) return oauth.refresh(stored, signal);
-            const identity = accessTokenIdentity(stored.access);
-            const store = await loadStore();
-            const account = store.accounts.find((account) => account.accountId === identity.accountId);
-            if (!account) throw new Error("The saved Pi login is not registered in Codex Rotator");
-            const refreshed = await readAccountCredential(account.alias, signal);
-            return { ...stored, access: refreshed.access, refresh: refreshed.refresh, expires: refreshed.expires };
-          },
-          toAuth: async (stored) => {
-            if (!await hasRotationAlternatives()) return oauth.toAuth(stored);
-            return { apiKey: (await credential()).access };
-          },
-        },
+    if (restoreAuth) return true;
+    // Pi Codex Provider checks object identity. Re-register the same provider so Pi also rebuilds models.json overrides.
+    const { apiKey, oauth } = provider.auth;
+    restoreAuth = () => {
+      if (apiKey) provider.auth.apiKey = apiKey;
+      else delete provider.auth.apiKey;
+      provider.auth.oauth = oauth;
+      if (ctx.modelRegistry.getRegisteredNativeProvider(PROVIDER) === provider) pi.registerProvider(provider);
+    };
+    provider.auth.apiKey = {
+      name: "Codex Rotator",
+      check: async () => ({ type: "oauth", source: "Codex Rotator" }),
+      resolve: async (input) => {
+        if (!await hasRotationAlternatives()) return apiKey?.resolve(input);
+        return { auth: { apiKey: (await credential(input.signal)).access }, source: "Codex Rotator" };
       },
-    });
+    };
+    provider.auth.oauth = {
+      ...oauth,
+      refresh: async (stored, signal) => {
+        if (!await hasRotationAlternatives()) return oauth.refresh(stored, signal);
+        const identity = accessTokenIdentity(stored.access);
+        const store = await loadStore();
+        const account = store.accounts.find((account) => account.accountId === identity.accountId);
+        if (!account) throw new Error("The saved Pi login is not registered in Codex Rotator");
+        const refreshed = await readAccountCredential(account.alias, signal);
+        return { ...stored, access: refreshed.access, refresh: refreshed.refresh, expires: refreshed.expires };
+      },
+      toAuth: async (stored) => {
+        if (!await hasRotationAlternatives()) return oauth.toAuth(stored);
+        return { apiKey: (await credential()).access };
+      },
+    };
+    pi.registerProvider(provider);
 
     return true;
   }
 
   pi.on("session_start", async (_event, ctx) => { await initialize(ctx); });
+  pi.on("session_shutdown", (_event, ctx) => restoreNormalAuth(ctx));
   pi.on("before_agent_start", async (_event, ctx) => {
     await initialize(ctx);
   });
